@@ -9,6 +9,9 @@
 #include <unordered_map>
 #include <optional>
 #include <ranges>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
 
 using namespace std::literals;
 
@@ -148,6 +151,79 @@ enum DescStatus {
     FAILED,
 };
 
+static const char *s_envValue(const char *name)
+{
+    return std::getenv(name);
+}
+
+static bool s_envEnabled(const char *name)
+{
+    const char *v = s_envValue(name);
+    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+}
+
+static bool s_runningUnderGamescope()
+{
+    if (const char *v = s_envValue("GAMESCOPE_WAYLAND_DISPLAY")) {
+        if (v[0] != '\0')
+            return true;
+    }
+    if (const char *v = s_envValue("WAYLAND_DISPLAY")) {
+        if (std::strstr(v, "gamescope") != nullptr)
+            return true;
+    }
+    return false;
+}
+
+static bool s_needsHdrWsi(VkPhysicalDevice physicalDevice, const vkroots::VkInstanceDispatch *pInstanceDispatch)
+{
+    static std::mutex s_mutex;
+    static std::unordered_map<VkPhysicalDevice, bool> s_cache;
+
+    std::scoped_lock lock(s_mutex);
+    if (auto it = s_cache.find(physicalDevice); it != s_cache.end())
+        return it->second;
+
+    VkPhysicalDeviceDriverProperties driverProps {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES,
+    };
+    VkPhysicalDeviceProperties2 props {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+        .pNext = &driverProps,
+    };
+    pInstanceDispatch->GetPhysicalDeviceProperties2(physicalDevice, &props);
+
+    unsigned mesaMajor = 0, mesaMinor = 0;
+    const bool isMesa =
+        std::sscanf(driverProps.driverInfo, "Mesa %u.%u", &mesaMajor, &mesaMinor) == 2;
+
+    bool needs = false;
+    const char *reason = "";
+
+    if (s_envEnabled("HDR_WSI_FORCE")) {
+        needs = true;
+        reason = "forced on by HDR_WSI_FORCE";
+    } else if (s_runningUnderGamescope() && !s_envEnabled("HDR_WSI_ALLOW_GAMESCOPE")) {
+        reason = "Gamescope implements color management itself";
+    } else if (!isMesa) {
+        needs = true;
+        reason = "driver does not implement the color management protocol";
+    } else if (mesaMajor > 25 || (mesaMajor == 25 && mesaMinor >= 1)) {
+        reason = "Mesa >= 25.1 implements the color management protocol";
+    } else {
+        needs = true;
+        reason = "Mesa < 25.1 still needs the layer";
+    }
+
+    fprintf(stderr, "[HDR Layer] '%s' (%s, driverID %u): %s (%s)\n",
+            props.properties.deviceName, driverProps.driverName,
+            static_cast<unsigned>(driverProps.driverID),
+            needs ? "active" : "inert", reason);
+
+    s_cache.emplace(physicalDevice, needs);
+    return needs;
+}
+
 class VkInstanceOverrides
 {
 public:
@@ -208,6 +284,9 @@ public:
         uint32_t *pSurfaceFormatCount,
         VkSurfaceFormatKHR *pSurfaceFormats)
     {
+        if (!s_needsHdrWsi(physicalDevice, pDispatch))
+            return pDispatch->GetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, surface, pSurfaceFormatCount, pSurfaceFormats);
+
         auto hdrSurface = HdrSurface::get(surface);
         if (!hdrSurface)
             return pDispatch->GetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, surface, pSurfaceFormatCount, pSurfaceFormats);
@@ -276,6 +355,9 @@ public:
         uint32_t *pSurfaceFormatCount,
         VkSurfaceFormat2KHR *pSurfaceFormats)
     {
+        if (!s_needsHdrWsi(physicalDevice, pDispatch))
+            return pDispatch->GetPhysicalDeviceSurfaceFormats2KHR(physicalDevice, pSurfaceInfo, pSurfaceFormatCount, pSurfaceFormats);
+
         auto hdrSurface = HdrSurface::get(pSurfaceInfo->surface);
         if (!hdrSurface) {
             return pDispatch->GetPhysicalDeviceSurfaceFormats2KHR(physicalDevice, pSurfaceInfo, pSurfaceFormatCount, pSurfaceFormats);
@@ -384,6 +466,9 @@ public:
             }
         }
 
+        if (!s_needsHdrWsi(physicalDevice, pDispatch))
+            return pDispatch->EnumerateDeviceExtensionProperties(physicalDevice, pLayerName, pPropertyCount, pProperties);
+
         return vkroots::helpers::append(
                    pDispatch->EnumerateDeviceExtensionProperties,
                    s_LayerExposedExts,
@@ -455,7 +540,7 @@ public:
         VkSwapchainKHR *pSwapchain)
     {
         auto hdrSurface = HdrSurface::get(pCreateInfo->surface);
-        if (!hdrSurface)
+        if (!hdrSurface || !s_needsHdrWsi(pDispatch->PhysicalDevice, pDispatch->pPhysicalDeviceDispatch->pInstanceDispatch))
             return pDispatch->CreateSwapchainKHR(device, pCreateInfo, pAllocator, pSwapchain);
 
         VkSwapchainCreateInfoKHR swapchainInfo = *pCreateInfo;
